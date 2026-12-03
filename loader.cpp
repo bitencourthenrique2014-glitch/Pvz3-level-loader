@@ -19,7 +19,8 @@
 #include <mutex>
 #include <sstream>
 #include <string>
-#include "dobby.h"
+#include <sys/mman.h>
+#include <cstddef>
 
 #define TAG "PvZLoader"
 // RVA de BattleDefinitionProvider.GetBattle(int) tirado do dump (0x029EACD8-0x029EAD54).
@@ -166,6 +167,51 @@ static void* hook_GetBattle(void* self, int32_t id, const void* mi) {
     return obj;
 }
 
+// ---- hook inline proprio para arm64 (sem biblioteca externa) ----
+// Troca as 4 primeiras instrucoes da funcao por: LDR X16,#8 ; BR X16 ; .quad destino
+// e monta um trampolim que executa as instrucoes originais e volta para target+16.
+// So trata ADRP (que e relocado); se achar outra instrucao dependente de posicao, recusa.
+static bool hookFunction(void* target, void* replacement, void** origOut) {
+    uint32_t* t = (uint32_t*)target;
+    uint8_t* tr = (uint8_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tr == MAP_FAILED) { logf("ERRO: mmap do trampolim falhou"); return false; }
+    uint32_t* o = (uint32_t*)tr;
+    for (int i = 0; i < 4; i++) {
+        uint32_t w = t[i];
+        if ((w & 0x9F000000) == 0x90000000) {                       // ADRP Xd, page
+            uint32_t rd = w & 0x1F;
+            int64_t imm = (int64_t)((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3));
+            if (imm & (1 << 20)) imm -= (1 << 21);                  // sinal (21 bits)
+            uint64_t pc = (uint64_t)(uintptr_t)(t + i);
+            uint64_t page = (pc & ~0xFFFULL) + ((uint64_t)imm << 12);
+            *o++ = 0x58000040 | rd;                                 // LDR Xd, #8
+            *o++ = 0x14000003;                                      // B +12 (pula o literal)
+            memcpy(o, &page, 8); o += 2;
+        } else if ((w & 0x9F000000) == 0x10000000 || (w & 0x3B000000) == 0x18000000 ||
+                   (w & 0x7C000000) == 0x14000000 || (w & 0xFF000010) == 0x54000000 ||
+                   (w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000) {
+            logf("ERRO: instrucao %08x no inicio da funcao nao pode ser copiada", w);
+            munmap(tr, 4096); return false;
+        } else *o++ = w;
+    }
+    uint64_t back = (uint64_t)(uintptr_t)(t + 4);
+    *o++ = 0x58000050;                                              // LDR X16, #8
+    *o++ = 0xD61F0200;                                              // BR X16
+    memcpy(o, &back, 8); o += 2;
+    __builtin___clear_cache((char*)tr, (char*)o);
+    mprotect(tr, 4096, PROT_READ | PROT_EXEC);
+
+    uintptr_t pg = (uintptr_t)target & ~0xFFFUL;
+    if (mprotect((void*)pg, 8192, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) { logf("ERRO: mprotect do alvo falhou"); return false; }
+    uint32_t patch[4] = { 0x58000050, 0xD61F0200, 0, 0 };
+    uint64_t dst = (uint64_t)(uintptr_t)replacement; memcpy(&patch[2], &dst, 8);
+    *origOut = (void*)tr;
+    memcpy(target, patch, 16);
+    __builtin___clear_cache((char*)target, (char*)target + 16);
+    mprotect((void*)pg, 8192, PROT_READ | PROT_EXEC);
+    return true;
+}
+
 static uintptr_t moduleBase(const char* lib) {
     std::ifstream f("/proc/self/maps"); std::string line;
     while (std::getline(f, line)) {
@@ -208,8 +254,8 @@ static void* installThread(void*) {
     uintptr_t base = moduleBase("libil2cpp.so");
     if (!base) { logf("ERRO: base do libil2cpp.so nao encontrada"); return nullptr; }
     void* target = (void*)(base + RVA_GET_BATTLE);
-    int r = DobbyHook(target, (void*)hook_GetBattle, (void**)&orig_GetBattle);
-    logf("Hook em %p (base %p + 0x%lx): %s", target, (void*)base, (unsigned long)RVA_GET_BATTLE, r == 0 ? "OK" : "FALHOU");
+    bool okHook = hookFunction(target, (void*)hook_GetBattle, (void**)&orig_GetBattle);
+    logf("Hook em %p (base %p + 0x%lx): %s", target, (void*)base, (unsigned long)RVA_GET_BATTLE, okHook ? "OK" : "FALHOU");
     return nullptr;
 }
 
