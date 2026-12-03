@@ -115,7 +115,16 @@ static void* parseBattleJson(const std::string& json) {
 static JavaVM* g_vm = nullptr;
 static AAssetManager* g_am = nullptr;
 
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) { g_vm = vm; return JNI_VERSION_1_6; }
+// Este arquivo vira o "libmain.so" do APK. O libmain.so ORIGINAL do jogo e renomeado para
+// libmain_orig.so; aqui guardamos a JavaVM e repassamos a chamada para o original.
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+    g_vm = vm;
+    void* h = dlopen("libmain_orig.so", RTLD_NOW);
+    if (!h) { logf("ERRO: libmain_orig.so nao encontrado (renomeie o libmain.so original)"); return JNI_VERSION_1_6; }
+    typedef jint (*OnLoadFn)(JavaVM*, void*);
+    OnLoadFn f = (OnLoadFn)dlsym(h, "JNI_OnLoad");
+    return f ? f(vm, reserved) : JNI_VERSION_1_6;
+}
 
 static bool initAssets() {
     for (int i = 0; i < 400 && !g_vm; i++) usleep(100000);
